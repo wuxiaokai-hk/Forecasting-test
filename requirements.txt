@@ -1,1 +1,5 @@
 numpy
+# optional: gradient boosting with any loss (loss_lab/gbm.py)
+# lightgbm
+# optional: PyTorch models with any loss (loss_lab/torch_models.py)
+# torch

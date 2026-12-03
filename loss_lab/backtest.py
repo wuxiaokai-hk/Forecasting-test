@@ -16,6 +16,8 @@ from . import losses, models, optim, penalties
 
 
 class Variant:
+    """A numpy model/loss/penalty fitted by optim.fit. Every variant has fit(d, end) and forecast(fit, d, origin, H),
+    so the backtest treats numpy, LightGBM and PyTorch variants the same way."""
     def __init__(self, spec, scale, bound_rho=True):
         m, l, p = (spec.split("/") + ["none", "none"])[:3]
         self.spec = spec
@@ -25,6 +27,23 @@ class Variant:
 
     def fit(self, d, end):
         return optim.fit(self.model, self.loss, self.penalty, d, end, bounds=self.bounds)
+
+    def forecast(self, fit, d, origin, H):
+        return self.model.forecast(fit.theta, d, origin, H)
+
+
+def make_variant(spec, scale, bound_rho=True):
+    """gbm/<loss>  -> LightGBM with that loss as its objective (gbm.py, optional)
+    torch-ardl/<loss>, torch-tf/<loss>  -> PyTorch models trained on that loss (torch_models.py, optional)
+    anything else  -> numpy model/loss/penalty"""
+    head = spec.split("/")[0].split(":")[0]
+    if head == "gbm":
+        from .gbm import GBMVariant
+        return GBMVariant(spec, losses.parse(spec.split("/")[1] if "/" in spec else "mse", scale))
+    if head.startswith("torch"):
+        from .torch_models import TorchVariant
+        return TorchVariant(spec, scale)
+    return Variant(spec, scale, bound_rho)
 
 
 def cumulative_error(fc, act, how):
@@ -36,7 +55,7 @@ def cumulative_error(fc, act, how):
 
 def run(d, specs, H=8, first_origin=None, bound_rho=True):
     scale = float(np.std(d.y[d.ok]))
-    V = [Variant(s, scale, bound_rho) for s in specs]
+    V = [make_variant(s, scale, bound_rho) for s in specs]
     start = d.dates.index(first_origin) if first_origin else max(40, len(d.y) // 3)
     origins = [o for o in range(start, len(d.y) - H) if d.ok[o:o + H + 1].all()]
     E = {v.spec: np.zeros((len(origins), H)) for v in V}      # cumulative errors
@@ -47,7 +66,7 @@ def run(d, specs, H=8, first_origin=None, bound_rho=True):
         for v in V:
             r = v.fit(d, o)
             notes[v.spec].append(r.converged)
-            fc = v.model.forecast(r.theta, d, o, H)
+            fc = v.forecast(r, d, o, H)
             E[v.spec][i], G[v.spec][i] = cumulative_error(fc, act, d.transform), fc - act
     return V, origins, E, G, notes
 

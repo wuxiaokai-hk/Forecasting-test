@@ -43,11 +43,23 @@ def main():
         err = np.max(np.abs(num - L.grad(y - yhat)))
         ok(f"gradient of {L.name}", err < 1e-6, f"max diff {err:.1e}")
 
+    # 1b. structured and user-defined losses, on an error TABLE (origins x horizons)
+    Y, Yh = rng.normal(size=(12, 5)), rng.normal(size=(12, 5))
+    cus = losses.Custom(lambda E: np.mean((E[:, 0] + E[:, 1]) ** 2))
+    for L in [losses.Cumulative(), losses.HorizonWeighted(0.7), cus,
+              losses.Custom(lambda E: np.mean(np.log(np.cosh(E))), grad_fn=lambda E: np.tanh(E) / E.size)]:
+        num = fd_grad(lambda v: L.value(Y - v.reshape(Y.shape)), Yh.ravel()).reshape(Y.shape)
+        err = np.max(np.abs(num - L.grad(Y - Yh)))
+        ok(f"gradient of {L.name} on a table", err < 1e-6, f"max diff {err:.1e}")
+    cum_num = losses.Custom(lambda E: np.mean(E.sum(axis=1) ** 2))
+    err = np.max(np.abs(cum_num.grad(Y - Yh) - losses.Cumulative().grad(Y - Yh)))
+    ok("numerical gradient of Custom = analytic Cumulative", err < 1e-6, f"max diff {err:.1e}")
+
     # 2. Jacobians
     theta = np.array([0.3, 0.5, 0.2, -0.1, 0.05])
     for m in [models.MultiHorizon(6), models.OneStep()]:
-        num = np.column_stack([fd_grad(lambda t: m.training(t, d, end)[0][i], theta)
-                               for i in range(len(m.training(theta, d, end)[0]))]).T
+        num = np.column_stack([fd_grad(lambda t: m.training(t, d, end)[0].ravel()[i], theta)
+                               for i in range(m.training(theta, d, end)[0].size)]).T
         err = np.max(np.abs(num - m.jacobian(theta, d, end)))
         ok(f"Jacobian of {m.name}", err < 1e-6, f"max diff {err:.1e}")
     err = np.max(np.abs(models.Numeric().jacobian(theta, d, end) - models.OneStep().jacobian(theta, d, end)))
@@ -91,12 +103,47 @@ def main():
     ok("Huber moves less than MSE after one outlier", hub_move < mse_move,
        f"total parameter change: MSE {mse_move:.3f}, Huber {hub_move:.3f}")
 
+    r_cum = optim.fit(m, losses.Cumulative(), penalties.NoPenalty(), d, end)
+    ok("cum on a one-step model = OLS (one column: same as MSE)", np.max(np.abs(r_cum.theta - ols)) < 1e-5,
+       f"max diff {np.max(np.abs(r_cum.theta - ols)):.1e}")
+
     # 6. recovery
     big = data.synthetic(4000, seed=5, outliers=0)
     r = optim.fit(m, losses.MSE(), penalties.NoPenalty(), big, len(big.y) - 1)
     truth = np.array(list(big.truth.values()))
     ok("OLS recovers the truth on 4,000 quarters", np.max(np.abs(r.theta - truth)) < 0.05,
        f"max diff {np.max(np.abs(r.theta - truth)):.3f}")
+
+    # 7. optional: LightGBM and PyTorch (skipped if not installed)
+    try:
+        from . import gbm
+        import lightgbm as lgb
+        p_, y_ = rng.normal(size=30), rng.normal(size=30)
+        g, h = gbm.objective(losses.MSE())(p_, lgb.Dataset(np.zeros((30, 1)), label=y_))
+        ok("LightGBM objective from MSE: grad 2(yhat - y), hess 2",
+           np.allclose(g, 2 * (p_ - y_), atol=1e-8) and np.allclose(h, 2.0, atol=1e-4))
+        v = gbm.GBMVariant("gbm/pinball:0.9", losses.Pinball(0.9, 0.05 * np.std(yv)), rounds=400)
+        f = v.fit(d, end)
+        fitted = f.init + f.booster.predict(np.column_stack([d.y[rows - 1], d.X[rows]]), raw_score=True)
+        share = np.mean(yv <= fitted)
+        ok("LightGBM with pinball(0.9): share of y below the fit ~ 0.9", abs(share - 0.9) < 0.06, f"share {share:.3f}")
+    except ImportError:
+        print("[skip] LightGBM not installed")
+    try:
+        import torch
+        from . import torch_models as tm
+        E = torch.tensor(Y - Yh, requires_grad=True)
+        tm.TORCH_LOSSES["cum"](E).backward()
+        err = np.max(np.abs(-E.grad.numpy() - losses.Cumulative().grad(Y - Yh)))
+        ok("autograd gradient of cum = analytic Cumulative.grad", err < 1e-10, f"max diff {err:.1e}")
+        mh = optim.fit(models.MultiHorizon(8), losses.MSE(), penalties.NoPenalty(), d, end - 20,
+                       bounds={1: (-0.99, 0.99)}).theta
+        net = tm.TorchVariant("torch-ardl:8/mse", 1.0).fit(d, end - 20).nets[0]
+        at = np.r_[net.c.item(), net.rho.item(), net.b.detach().numpy()]
+        ok("autograd ARDL = numpy multi-horizon fit (hand Jacobian)", np.max(np.abs(at - mh)) < 1e-3,
+           f"max diff {np.max(np.abs(at - mh)):.1e}")
+    except ImportError:
+        print("[skip] PyTorch not installed")
 
     print(f"\n{sum(PASS)} of {len(PASS)} checks passed")
     return all(PASS)

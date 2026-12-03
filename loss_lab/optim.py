@@ -2,7 +2,8 @@
 
 One iteration (Block 1 #2 of the AI curriculum, plus two practical additions):
 
-    g        = J' dloss/dyhat + dpenalty_smooth/dtheta          gradient (chain rule; models.py, losses.py)
+    g        = J' dloss/dyhat + dpenalty_smooth/dtheta          gradient (chain rule; models.py, losses.py);
+                                                                 dloss/dyhat is a table, flattened to match J's rows
     theta'   = prox( theta - step * g )                          step, then the L1 proximal step (penalties.py)
     accept if objective(theta') <= objective(theta) - (1/(2*step)) ||theta' - theta||^2   (sufficient decrease)
     else halve the step and try again                            backtracking: no learning rate to tune
@@ -29,6 +30,23 @@ class FitResult:
     history: list = field(default_factory=list)
 
 
+def _loss_grad_theta(model, loss, theta, d, end):
+    """d loss / d theta. Normally the chain rule J' dloss/dyhat. For a Custom loss with no written gradient, finite
+    differences on theta instead: 2 * (number of parameters) loss evaluations, far fewer than 2 * (number of errors)
+    for differences on each error, and the result is the same."""
+    if getattr(loss, "g", True) is None:
+        g, eps = np.zeros_like(theta), 1e-6
+        for j in range(len(theta)):
+            s = np.zeros_like(theta)
+            s[j] = eps * max(1.0, abs(theta[j]))
+            up = loss.value(np.subtract(*model.training(theta + s, d, end)[::-1]))
+            down = loss.value(np.subtract(*model.training(theta - s, d, end)[::-1]))
+            g[j] = (up - down) / (2 * s[j])
+        return g
+    yhat, y = model.training(theta, d, end)
+    return model.jacobian(theta, d, end).T @ loss.grad(y - yhat).ravel()
+
+
 def objective(model, loss, penalty, theta, d, end, mask):
     yhat, y = model.training(theta, d, end)
     return loss.value(y - yhat) + penalty.value(theta, mask)
@@ -48,7 +66,7 @@ def fit(model, loss, penalty, d, end, theta0=None, max_iter=5000, tol=1e-10, bou
     f0, step, hist = f, 1.0, [f]
     for it in range(1, max_iter + 1):
         yhat, y = model.training(theta, d, end)
-        g = model.jacobian(theta, d, end).T @ loss.grad(y - yhat) + penalty.grad(theta, mask)
+        g = _loss_grad_theta(model, loss, theta, d, end) + penalty.grad(theta, mask)
         smooth_f = loss.value(y - yhat) + penalty.value(theta, mask) * penalty.smooth
         while True:
             new = penalty.prox(theta - step * g, step, mask)

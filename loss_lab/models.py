@@ -3,8 +3,10 @@
 A model has to say three things; the loss and the optimiser do the rest:
 
     training(theta, d, end)  -> (yhat, y): every prediction the loss should judge, and what actually happened,
-                                using only quarters up to `end`
-    jacobian(theta, d, end)  -> J with J[i, j] = d yhat_i / d theta_j   (same rows as training)
+                                using only quarters up to `end`. Both are TABLES, one row per forecast origin and
+                                one column per horizon (one column for one-step models), so a loss can combine
+                                specific errors, e.g. sum each row to get the cumulative (balance) error
+    jacobian(theta, d, end)  -> J with J[i, j] = d yhat_i / d theta_j   (rows follow yhat.ravel())
     forecast(theta, d, origin, H) -> the H-quarter path from `origin`, drivers from d (actual or scenario)
 
 Gradient of the objective (chain rule):  d loss / d theta = J' (d loss / d yhat).
@@ -68,7 +70,7 @@ class OneStep(ARDLBase):
 
     def training(self, theta, d, end):
         rows = self._rows(d, end)
-        return self._design(d, rows) @ theta, d.y[rows]
+        return (self._design(d, rows) @ theta)[:, None], d.y[rows][:, None]
 
     def jacobian(self, theta, d, end):
         return self._design(d, self._rows(d, end))       # linear in theta: J is the regressor matrix
@@ -110,7 +112,7 @@ class MultiHorizon(ARDLBase):
                     g[:, -len(b):] += x
                 J[:, h], dprev = g, g
             P[:, h], Y[:, h], prev = new, d.y[O + 1 + h], new
-        return P.ravel(), Y.ravel(), J.reshape(-1, p)
+        return P, Y, J.reshape(-1, p)          # J rows follow P.ravel(): origin by origin, h = 1..H
 
     def training(self, theta, d, end):
         P, Y, _ = self._paths(theta, d, end, False)
@@ -131,7 +133,7 @@ class Numeric(OneStep):
 
     def training(self, theta, d, end):
         rows = self._rows(d, end)
-        return self.predict(theta, d, rows), d.y[rows]
+        return self.predict(theta, d, rows)[:, None], d.y[rows][:, None]
 
     def jacobian(self, theta, d, end, eps=1e-6):
         rows = self._rows(d, end)

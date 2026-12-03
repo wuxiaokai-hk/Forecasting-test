@@ -8,12 +8,15 @@ Examples (from the repository folder):
       --drivers "FHPI.ION|dlog|L1" "FYPD.ION|dlog|L1" "FRMORT5Y.IC|diff|L2" "FLBR.ION|diff|L1" \\
       --exclude 2020Q1 2020Q2 2020Q3 2020Q4 2021Q1 2021Q2 --first-origin 2012Q4
   python -m loss_lab.run --synthetic --variants onestep/mse multi:8/mse onestep/huber onestep/pinball:0.9
+  python -m loss_lab.run --synthetic --plugin examples/my_losses.py --variants onestep/mse multi:8/first_two
 
 The FIRST variant is the baseline the others are compared with. Results go to --out (CSV).
 """
 import argparse
 import csv
 import os
+import runpy
+import sys
 
 import numpy as np
 
@@ -52,8 +55,12 @@ def main(argv=None):
     ap.add_argument("--variants", nargs="*", default=DEFAULT)
     ap.add_argument("--horizon", type=int, default=8), ap.add_argument("--first-origin")
     ap.add_argument("--free-rho", action="store_true", help="do not bound rho to (-0.99, 0.99)")
+    ap.add_argument("--plugin", nargs="*", default=[], help="Python files that register() your own losses")
     ap.add_argument("--out", default="outputs/loss_lab")
     a = ap.parse_args(argv)
+    sys.path.insert(0, os.getcwd())
+    for f in a.plugin:                       # each file calls losses.register(name, factory)
+        runpy.run_path(f)
 
     if a.synthetic:
         T = 104
@@ -74,8 +81,14 @@ def main(argv=None):
 
     # parameters on the full sample: what each loss changes
     end = len(d.y) - 1
-    names = V[0].model.names(d)
-    coef = [{"variant": v.spec, **dict(zip(names, v.fit(d, end).theta))} for v in V]
+    ref = next((v for v in V if hasattr(v, "model") and hasattr(v.model, "names")), None)
+    names = ref.model.names(d) if ref else []
+    coef = []
+    for v in V:                                    # trees and networks have no coefficients to list
+        if hasattr(v, "model") and hasattr(v.model, "names") and v.model.names(d) == names:
+            coef.append({"variant": v.spec, **dict(zip(names, v.fit(d, end).theta))})
+        else:
+            coef.append({"variant": v.spec, **{n: float("nan") for n in names}})
     if d.truth:
         coef.append({"variant": "TRUE (synthetic)", **d.truth})
     print("\nParameters on all history (drivers per 1 sd, in pp of quarterly growth):")
